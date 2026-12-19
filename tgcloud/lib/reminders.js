@@ -67,16 +67,24 @@ export async function applyReminderCommand(userId, arg, now = nowSeconds()) {
  */
 export async function sendDueReminders(now) {
   const due = await getDueReminders(now, REMINDER_BATCH_SIZE)
+  console.log(`sendReminders: ${due.length} reminder(s) due at ${now}`)
 
   for (const reminder of due) {
     const nextDueAt = computeNextDue(reminder.nextDueAt, now, reminder.intervalMinutes * 60)
-    if (!(await claimReminder(reminder.id, reminder.nextDueAt, nextDueAt, now))) continue
+    if (!(await claimReminder(reminder.id, reminder.nextDueAt, nextDueAt, now))) {
+      console.log(`reminder ${reminder.id}: already claimed by another run, skipped`)
+      continue
+    }
 
     const word = await getRandomWordForUser(reminder.userId)
-    if (!word) continue
+    if (!word) {
+      console.log(`reminder ${reminder.id}: user ${reminder.userId} has no words, nothing to send`)
+      continue
+    }
 
     try {
       await api.sendRichMessage({ chat_id: reminder.tgId, ...renderReminder(word) })
+      console.log(`reminder ${reminder.id}: sent "${word.word}" to chat ${reminder.tgId}, next due ${nextDueAt}`)
     } catch (err) {
       if (err instanceof BotApiError && err.code === 403) {
         await disableReminder(reminder.userId) // the user blocked the bot
