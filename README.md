@@ -21,26 +21,28 @@ Details worth knowing:
 - **Definitions are automatic.** When a word is added, its definition is fetched from a dictionary API and stored. Words are shared between users, so a word someone has already added costs no extra lookup. A failed lookup never blocks saving.
 - **No duplicate storage.** Each word is stored once; users are linked to words through a join table (see [Data model](#data-model)). Removing a word from one user's list never affects other users.
 - **Add mode.** After tapping **Add word** (or sending `/add`), any plain text you send is saved as a word, for up to 10 minutes of inactivity. Any command, or the Done / Menu buttons, ends it.
-- **Reminders** are interval based: a random word from your list every 30 minutes, 1 hour, 2 hours, 3 hours, 6 hours, 12 hours or daily, or a custom interval from 15 minutes to 7 days. The first word arrives one full interval after you set it up.
+- **Reminders** are interval based: a random word from your list every 15 minutes, 30 minutes, 1 hour, 2 hours, 3 hours, 6 hours, 12 hours or daily, or a custom interval from 15 minutes to 7 days. The first word arrives one full interval after you set it up. Each user owns a self-re-enqueueing task chain, so no global schedule is needed.
 
 ## Project structure
 
 ```
 tgcloud/
-├── tgcloud.jsonc              Project config, including the reminder schedule
+├── tgcloud.jsonc              Project config (no reminder schedule is used)
 ├── schema.js                  Database tables
 ├── handlers/
 │   ├── message.js             Incoming messages: commands and add mode
 │   └── callback_query.js      Button taps (edits the message in place)
 ├── tasks/
-│   ├── sendReminders.js       Background task, run every minute by the schedule
+│   ├── sendUserReminder.js    One link in a user's reminder chain: send, then enqueue next
+│   ├── bootstrapReminderChains.js  One-time task that starts chains for existing reminders
+│   ├── debugReminders.js      Diagnostic task (can be deleted when no longer needed)
 │   └── seedWords.js           One-time task that loads starter words (can be deleted afterwards)
 └── lib/
-    ├── config.js              Settings: page size, reminder limits and presets, timeouts
+    ├── config.js              Settings: page size, reminder limits, presets, timeouts, enqueue limit
     ├── queries.js             Every database query
     ├── dictionary.js          Fetches a word's definition from the dictionary API
     ├── words.js               Saving a word: validate, look up definition, store, link
-    ├── reminders.js           Reminder settings and sending due reminders
+    ├── reminders.js           Reminder settings and the per-user task chain
     ├── state.js               Add-mode state, stored in kv with an expiry
     ├── screens.js             Connects a screen name to its data and its UI
     ├── ui.js                  ALL rendering: every rich message the user sees
@@ -77,7 +79,7 @@ Typed commands (`/list 2`) and button taps (`list:2`) both go through `buildScre
 users            id, tgId (unique), username, firstName, lastName, created
 vocabulary       id, word (unique, normalized), definition, created        shared by everyone
 user_vocabulary  userId, vocabularyId, created      PK (userId, vocabularyId)   the many-to-many link
-reminders        id, userId (unique), intervalMinutes, enabled, nextDueAt, lastSentAt
+reminders        id, userId (unique), intervalMinutes, enabled, version, nextDueAt, lastSentAt
 ```
 
 - Words are normalized (trimmed, lowercased, whitespace collapsed) before every lookup or insert.
@@ -86,33 +88,31 @@ reminders        id, userId (unique), intervalMinutes, enabled, nextDueAt, lastS
 
 ## How reminders work
 
-Telegram Serverless has no per-user timers and no per-user schedules, so reminders use the pattern its docs recommend:
+Telegram Serverless has no per-user timers and no per-user schedules. Instead of polling every minute, each enabled reminder owns a **self-re-enqueueing task chain**:
 
-1. `tgcloud.jsonc` declares **one** schedule that runs the `sendReminders` task every minute.
-2. The task asks the database which reminders are due (`enabled` and `nextDueAt <= now`), up to 25 per run.
-3. For each one it first **claims** the reminder by atomically moving `nextDueAt` forward, then sends a random word. Claiming first means overlapping runs cannot double-send.
-4. The next due time is the previous due time plus the interval (no drift), and missed intervals are skipped (no catch-up bursts).
-5. If more than 25 are due, the task enqueues itself to continue. On a Telegram rate limit (429) the reminder is released and the task retries after the requested delay. If a user has blocked the bot (403), their reminders are switched off.
+1. `/remind 45m` saves `intervalMinutes`, `nextDueAt = now + 45 min`, and bumps `version`. It then enqueues `sendUserReminder` for that user.
+2. When the task runs, it loads the reminder row. If it is disabled, or its `version` or `dueAt` no longer matches, the chain stops. This is how changing the interval or switching reminders off cancels the old chain without task cancellation.
+3. If it is still too early (a wake-up for a long interval), the task enqueues itself again for the remaining wait.
+4. When it is due, it first **claims** the reminder by atomically moving `nextDueAt` forward, then sends one random word. Claiming first means a stale or duplicate chain cannot double-send.
+5. After sending, the task enqueues the next link. The next due time is the previous due time plus the interval (no drift), and missed intervals are skipped (no catch-up bursts).
+6. A task can be scheduled at most **24 hours** ahead, so intervals up to 7 days are split into wake-up tasks. Each run still enqueues only one next link.
 
-A failed send skips that one reminder rather than retrying it, because tasks run at most once.
+Failure behavior:
+
+- No words in the list: skip the send, keep the chain going.
+- Telegram 403 (blocked bot): switch reminders off and stop the chain.
+- Telegram 429 (rate limit): restore the due time and enqueue a retry after the requested delay.
+- Other send errors: log and keep the chain going. A failed send is not retried, because tasks run at most once.
+- A failed `tasks.enqueue()` is the one case that silently ends a chain; the user would need to set the reminder again.
 
 ## Setup and deployment
 
 Requires Node.js and the `tgcloud` CLI (used through `npx`). Log in and link the project to your bot as described in the Telegram Serverless documentation.
 
-1. **Add the reminder schedule** to `tgcloud.jsonc`. The `schedules` block is the full set, so include any schedules you already have:
-
-   ```json
-   {
-     "schedules": {
-       "send-reminders": { "task": "sendReminders", "cron": "* * * * *" }
-     }
-   }
-   ```
-
-2. **Deploy the code**: `npx tgcloud push`
-3. **Apply database changes**: `npx tgcloud migrate`. Push only reports pending database changes, so run this whenever `schema.js` changes.
-4. Check everything with `npx tgcloud status`, and see the queue and the schedule's next run with `npx tgcloud tasks`.
+1. **Deploy the code**: `npx tgcloud push`. The `schedules` block in `tgcloud.jsonc` is empty because reminders no longer use a global cron.
+2. **Apply database changes**: `npx tgcloud migrate`. Push only reports pending database changes, so run this whenever `schema.js` changes. The `version` column must exist before chains are started.
+3. **Start chains for existing reminders (one time)**: `npx tgcloud run tasks/bootstrapReminderChains "{}"`. Reminders created after this are chained automatically by `/remind`.
+4. Check everything with `npx tgcloud status`, and see queued chain links with `npx tgcloud tasks`.
 
 ### Seeding starter words (optional, one time)
 
@@ -128,13 +128,14 @@ On Windows Command Prompt, wrap the JSON in **double** quotes as above. The sing
 
 ### Trying things locally
 
-`npx tgcloud run <path> '<input>'` runs your **local** code immediately against the **real** database and Bot API (nothing is simulated), for example `npx tgcloud run tasks/sendReminders "{}"` to trigger a reminder pass by hand.
+`npx tgcloud run <path> '<input>'` runs your **local** code immediately against the **real** database and Bot API (nothing is simulated). For reminders, `npx tgcloud run tasks/debugReminders "{}"` prints every reminder and its due time, and `npx tgcloud run tasks/debugReminders "{ tgId: 123456789, makeDue: true }"` queues that user's chain right away.
 
 ## Platform constraints that shaped the design
 
 - **No timers.** There is no `setTimeout`; anything "later" is a task.
-- **Cron is UTC only**, with one-minute resolution and no per-user schedules.
-- **Tasks run at most once**, cannot be cancelled or listed, and can be scheduled at most 24 hours ahead. A run may enqueue only a handful of tasks, so work is done in batches.
+- **Tasks run at most once**, cannot be cancelled or listed. Reminders work around this by re-enqueueing themselves; a `version` column makes old chains stop after a config change.
+- **A task can be scheduled at most 24 hours ahead**, so longer reminder intervals are split into wake-up tasks.
+- **A run may enqueue only a handful of tasks.** Each reminder chain enqueues exactly one next link.
 - **SQLite, no foreign keys.** The query builder has no joins, so list, search and random queries use raw SQL.
 - **kv vs cache.** Anything that must survive (like add mode) lives in `kv`; `cache` can be dropped at any time.
 - **Rich messages.** An edit must resend `reply_markup` only for reply keyboards; Vocabot's buttons are inside the message HTML.
@@ -149,4 +150,4 @@ On Windows Command Prompt, wrap the JSON in **double** quotes as above. The sing
 
 ## Status
 
-Work in progress. The pure logic (command and interval parsing, pagination, validation, next-due calculation, rendering) has been checked locally. The database, dictionary, task and Telegram calls only run on the platform, so test them with `tgcloud run` and on the live bot.
+Work in progress. The pure logic (command and interval parsing, pagination, validation, next-due calculation, rendering) has been checked locally. The database, dictionary, task and Telegram calls only run on the platform, so test them with `tgcloud run` and on the live bot. Reminder chains in particular need a live end-to-end check after `bootstrapReminderChains`.

@@ -31,11 +31,11 @@ export const MIN_REMINDER_MINUTES = 15
 export const MAX_REMINDER_MINUTES = 7 * 24 * 60
 
 /**
- * How many due reminders one run of the `sendReminders` task handles. If more
- * are due, the task enqueues itself to continue.
+ * Longest time a task may be scheduled ahead, in seconds. Longer reminder
+ * intervals are split into several wake-up tasks.
  * @type {number}
  */
-export const REMINDER_BATCH_SIZE = 25
+export const MAX_TASK_DELAY_SECONDS = 24 * 60 * 60
 
 /**
  * One-tap reminder intervals shown as buttons. `arg` is what the button sends

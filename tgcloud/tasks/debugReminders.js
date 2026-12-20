@@ -1,5 +1,6 @@
 import { db } from 'sdk'
 import { sql } from 'sdk/db'
+import { enqueueReminderChain } from '../lib/reminders.js'
 import { getReminder, getUserByTgId, releaseReminder } from '../lib/queries.js'
 import { nowSeconds } from '../lib/utils.js'
 
@@ -13,8 +14,8 @@ import { nowSeconds } from '../lib/utils.js'
  *
  * @param {Object} [input]
  * @param {number} [input.tgId]       Telegram user id to act on.
- * @param {boolean} [input.makeDue]   With `tgId`: set that user's reminder due right now,
- *   so the next `sendReminders` run (or the next scheduled minute) sends it.
+ * @param {boolean} [input.makeDue]   With `tgId`: set that user's reminder due right now
+ *   and queue its chain immediately.
  * @returns {Promise<void>}
  */
 export default async function (input) {
@@ -26,7 +27,8 @@ export default async function (input) {
     if (!reminder) console.warn(`No reminder found for Telegram id ${input.tgId}. Set one with /remind first.`)
     else {
       await releaseReminder(reminder.id, now - 1)
-      console.log(`Reminder ${reminder.id} is now due.`)
+      await enqueueReminderChain(user.id, reminder.version, now - 1, { now })
+      console.log(`Reminder ${reminder.id} is now due and its chain was queued.`)
     }
   }
 

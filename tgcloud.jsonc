@@ -3,9 +3,8 @@
   // "static": {
   //   "source": "dist"
   // },
-  // Run a task (tgcloud/tasks/<name>.js) on a schedule: cron, 5 fields, UTC.
-  // "schedules": {
-  //   "daily-digest": { "task": "digest", "cron": "0 6 * * *" }
-  // },
+  // Reminders are per-user task chains; no global schedule is needed.
+  // The empty block removes the old send-reminders schedule on push.
+  "schedules": {},
   "$schema": "./node_modules/@tgcloud/cli/schema/tgcloud.json"
 }

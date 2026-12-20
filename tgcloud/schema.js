@@ -52,8 +52,9 @@ export const userVocabulary = table('user_vocabulary', {
 /**
  * reminders
  * One row per user who has configured (or switched off) word reminders.
- * The scheduled task `sendReminders` runs every minute and sends a random
- * word to everyone whose `nextDueAt` has passed.
+ * Each enabled reminder owns a self-re-enqueueing task chain. This row is
+ * the source of truth; `version` invalidates old chains when a user changes
+ * or turns off their reminder.
  *
  * All timestamps are unix SECONDS (plain integers, so raw SQL comparisons work).
  * userId is a logical link to users.id (foreign keys are not supported).
@@ -63,9 +64,10 @@ export const reminders = table('reminders', {
   userId:          integer('user_id').notNull().unique(),   // one reminder per user
   intervalMinutes: integer('interval_minutes').notNull(),   // how often to send
   enabled:         boolean('enabled').notNull().default(true),
+  version:         integer('version').notNull().default(0), // bumped whenever the config changes
   nextDueAt:       integer('next_due_at').notNull(),        // when the next word is due
   lastSentAt:      integer('last_sent_at'),                 // when one was last sent
 }, (t) => ({
-  // Lets the per-minute "what is due?" query avoid scanning every user.
+  // Keeps due-reminder lookups cheap for diagnostics and future maintenance.
   dueIdx: index('idx_reminders_due').on(t.enabled, t.nextDueAt),
 }))

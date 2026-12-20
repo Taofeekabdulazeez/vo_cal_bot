@@ -330,8 +330,34 @@ export async function deleteOrphanWords() {
  * @property {number} userId
  * @property {number} intervalMinutes  How often a word is sent.
  * @property {boolean} enabled         false if the user switched reminders off.
+ * @property {number} version          Incremented on every config change; identifies the active task chain.
  * @property {number} nextDueAt        When the next word is due.
  * @property {number|null} lastSentAt  When a word was last sent.
+ */
+
+/**
+ * A reminder joined with the Telegram chat id needed to send it. Raw SQL
+ * results are not converted, so `enabled` is 0/1 here.
+ * @typedef {Object} ReminderWithChat
+ * @property {number} id
+ * @property {number} userId
+ * @property {number} tgId
+ * @property {number} intervalMinutes
+ * @property {number} enabled       0 or 1.
+ * @property {number} version
+ * @property {number} nextDueAt     Unix seconds.
+ * @property {number|null} lastSentAt
+ */
+
+/**
+ * An enabled reminder, used when bootstrapping task chains.
+ * @typedef {Object} EnabledReminder
+ * @property {number} id
+ * @property {number} userId
+ * @property {number} tgId
+ * @property {number} intervalMinutes
+ * @property {number} version
+ * @property {number} nextDueAt     Unix seconds.
  */
 
 /**
@@ -346,77 +372,129 @@ export async function getReminder(userId) {
 }
 
 /**
- * Create or replace a user's reminder and switch it on.
- *
- * @param {number} userId           Internal user id (`users.id`).
- * @param {number} intervalMinutes  How often to send a word, in minutes.
- * @param {number} nextDueAt        When the first word is due (unix seconds).
- * @returns {Promise<Reminder>} The saved reminder row.
- */
-export async function upsertReminder(userId, intervalMinutes, nextDueAt) {
-  await db.insert(reminders)
-    .values({ userId, intervalMinutes, enabled: true, nextDueAt })
-    .onConflictDoUpdate({ target: reminders.userId, set: { intervalMinutes, enabled: true, nextDueAt } })
-  return getReminder(userId)
-}
-
-/**
- * Switch a user's reminder off (the settings are kept).
+ * Get a user's reminder together with the chat id to send to.
  *
  * @param {number} userId  Internal user id (`users.id`).
- * @returns {Promise<boolean>} true if the user had a reminder, false otherwise.
+ * @returns {Promise<ReminderWithChat|null>} The reminder, or null if none.
  */
-export async function disableReminder(userId) {
-  const res = await db.update(reminders).set({ enabled: false }).where(eq(reminders.userId, userId)).run()
-  return res.rowsAffected > 0
+export async function getReminderWithChat(userId) {
+  return db.get(sql`
+    SELECT r.id, r.user_id AS userId, u.tg_id AS tgId,
+           r.interval_minutes AS intervalMinutes, r.enabled,
+           r.version, r.next_due_at AS nextDueAt, r.last_sent_at AS lastSentAt
+    FROM reminders r
+    JOIN users u ON u.id = r.user_id
+    WHERE r.user_id = ${userId}
+  `)
 }
 
 /**
- * Find reminders that are due, oldest first, together with the Telegram id of
- * the user to send to. (In a private chat, the chat id equals the user's
- * Telegram id.)
+ * List a page of enabled reminders, with the chat id needed to send them.
+ * Used by the one-time bootstrap task, which must stay within the platform's
+ * limit of 10 enqueues per run.
  *
- * @param {number} now    The current time (unix seconds).
- * @param {number} limit  Maximum number of reminders to return.
- * @returns {Promise<Array<{id: number, userId: number, tgId: number, intervalMinutes: number, nextDueAt: number}>>}
- *   The due reminders (empty array if none).
+ * @param {Object} [options]
+ * @param {number} [options.afterId=0]  Only reminders with a larger id.
+ * @param {number} [options.limit=10]   Maximum rows to return.
+ * @returns {Promise<EnabledReminder[]>} The enabled reminders (empty array if none).
  */
-export async function getDueReminders(now, limit) {
+export async function getEnabledReminders({ afterId = 0, limit = 10 } = {}) {
   return db.all(sql`
     SELECT r.id, r.user_id AS userId, u.tg_id AS tgId,
-           r.interval_minutes AS intervalMinutes, r.next_due_at AS nextDueAt
+           r.interval_minutes AS intervalMinutes, r.version,
+           r.next_due_at AS nextDueAt
     FROM reminders r
     JOIN users u ON u.id = r.user_id
-    WHERE r.enabled = 1 AND r.next_due_at <= ${now}
-    ORDER BY r.next_due_at ASC
+    WHERE r.enabled = 1 AND r.id > ${afterId}
+    ORDER BY r.id ASC
     LIMIT ${limit}
   `)
 }
 
 /**
- * Claim a due reminder by moving its due time forward BEFORE sending. The
- * update only succeeds if the reminder is still enabled and still has the due
- * time the caller saw, so when two task runs overlap only one of them wins
- * and the user never gets the same reminder twice.
+ * Create or replace a user's reminder and switch it on. Every save bumps
+ * `version`, which invalidates the previous task chain.
  *
- * @param {number} id              Reminder id.
- * @param {number} expectedDueAt   The due time the caller read (unix seconds).
- * @param {number} nextDueAt       The new due time to store (unix seconds).
- * @param {number} now             The current time, stored as the last-sent time (unix seconds).
- * @returns {Promise<boolean>} true if this caller claimed it, false if
- *   someone else got there first (or it was switched off).
+ * @param {number} userId           Internal user id (`users.id`).
+ * @param {number} intervalMinutes  How often to send a word, in minutes.
+ * @param {number} nextDueAt        When the first word is due (unix seconds).
+ * @returns {Promise<Reminder>} The saved reminder row, including its new version.
  */
-export async function claimReminder(id, expectedDueAt, nextDueAt, now) {
-  const res = await db.update(reminders)
-    .set({ nextDueAt, lastSentAt: now })
-    .where(and(eq(reminders.id, id), eq(reminders.nextDueAt, expectedDueAt), eq(reminders.enabled, true)))
-    .run()
+export async function upsertReminder(userId, intervalMinutes, nextDueAt) {
+  await db.run(sql`
+    INSERT INTO reminders (user_id, interval_minutes, enabled, version, next_due_at)
+    VALUES (${userId}, ${intervalMinutes}, 1, 0, ${nextDueAt})
+    ON CONFLICT(user_id) DO UPDATE SET
+      interval_minutes = excluded.interval_minutes,
+      enabled = 1,
+      version = version + 1,
+      next_due_at = excluded.next_due_at
+  `)
+  return getReminder(userId)
+}
+
+/**
+ * Switch a user's reminder off (the settings are kept). The version bump
+ * stops the existing task chain.
+ *
+ * @param {number} userId  Internal user id (`users.id`).
+ * @returns {Promise<boolean>} true if the user had a reminder, false otherwise.
+ */
+export async function disableReminder(userId) {
+  const res = await db.run(sql`
+    UPDATE reminders SET enabled = 0, version = version + 1
+    WHERE user_id = ${userId}
+  `)
   return res.rowsAffected > 0
 }
 
 /**
- * Put a claimed reminder back to a previous due time, so it is picked up
- * again (used when Telegram rate-limits a send).
+ * Invalidate an existing chain without changing its config. Used once when
+ * bootstrapping reminders that predate per-user chains.
+ *
+ * @param {number} id  Reminder id.
+ * @returns {Promise<{version: number, nextDueAt: number}|null>} The rotated
+ *   version and due time, or null if the reminder no longer exists.
+ */
+export async function rotateReminderChain(id) {
+  const res = await db.run(sql`
+    UPDATE reminders SET version = version + 1 WHERE id = ${id}
+  `)
+  if (!res.rowsAffected) return null
+  return db.get(sql`
+    SELECT version, next_due_at AS nextDueAt FROM reminders WHERE id = ${id}
+  `)
+}
+
+/**
+ * Claim a due reminder by moving its due time forward BEFORE sending. The
+ * update only succeeds if the reminder is still enabled and still has the
+ * version and due time the caller saw, so stale or duplicate chains cannot
+ * send the same word twice.
+ *
+ * @param {number} id              Reminder id.
+ * @param {number} expectedVersion Chain version the caller saw.
+ * @param {number} expectedDueAt   The due time the caller saw (unix seconds).
+ * @param {number} nextDueAt       The new due time to store (unix seconds).
+ * @param {number} now             The current time, stored as the last-sent time (unix seconds).
+ * @returns {Promise<boolean>} true if this caller claimed it, false if
+ *   another chain won, the config changed, or it was switched off.
+ */
+export async function claimReminder(id, expectedVersion, expectedDueAt, nextDueAt, now) {
+  const res = await db.run(sql`
+    UPDATE reminders
+    SET next_due_at = ${nextDueAt}, last_sent_at = ${now}
+    WHERE id = ${id}
+      AND version = ${expectedVersion}
+      AND next_due_at = ${expectedDueAt}
+      AND enabled = 1
+  `)
+  return res.rowsAffected > 0
+}
+
+/**
+ * Put a claimed reminder back to a previous due time, so the chain retries it
+ * (used when Telegram rate-limits a send).
  *
  * @param {number} id     Reminder id.
  * @param {number} dueAt  The due time to restore (unix seconds).
