@@ -226,7 +226,8 @@ export async function getUserWordByText(userId, rawWord) {
 }
 
 /**
- * Get one page of the user's words, newest first. Pair with
+ * Get one page of the user's words, sorted alphabetically A-Z. The id is a
+ * stable tie-breaker so pagination never jumps between pages. Pair with
  * {@link countUserWords} to build "page 2 of 5" navigation.
  *
  * @param {number} userId                Internal user id (`users.id`).
@@ -241,7 +242,7 @@ export async function listUserWords(userId, { limit = 10, offset = 0 } = {}) {
     FROM user_vocabulary uv
     JOIN vocabulary v ON v.id = uv.vocabulary_id
     WHERE uv.user_id = ${userId}
-    ORDER BY uv.created_at DESC, v.id DESC
+    ORDER BY v.word ASC, v.id ASC
     LIMIT ${limit} OFFSET ${offset}
   `)
 }

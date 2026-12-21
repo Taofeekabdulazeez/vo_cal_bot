@@ -2,7 +2,7 @@
  * How many words /list shows per page.
  * @type {number}
  */
-export const PAGE_SIZE = 20
+export const PAGE_SIZE = 5
 
 /**
  * Longest word or phrase (in characters) a user may add.

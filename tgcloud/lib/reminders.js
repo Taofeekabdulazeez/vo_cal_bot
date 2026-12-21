@@ -9,6 +9,7 @@ import {
   releaseReminder,
   upsertReminder,
 } from './queries.js'
+import { buildShareUrls, getBotUsername } from './shares.js'
 import { renderReminder } from './ui.js'
 import { computeNextDue, nowSeconds, parseInterval } from './utils.js'
 
@@ -130,7 +131,8 @@ export async function sendUserReminder(input, ctx) {
     if (!word) {
       console.log(`reminder ${reminder.id}: user ${userId} has no words, nothing to send`)
     } else {
-      await api.sendRichMessage({ chat_id: reminder.tgId, ...renderReminder(word) })
+      const urls = buildShareUrls(word, await getBotUsername(), null)
+      await api.sendRichMessage({ chat_id: reminder.tgId, ...renderReminder(word, urls?.shareUrl ?? null) })
       console.log(`reminder ${reminder.id}: sent "${word.word}" to chat ${reminder.tgId}, next due ${nextDueAt}`)
     }
   } catch (err) {

@@ -12,15 +12,20 @@ All screens are **Telegram rich messages** (headings, collapsible entries, quote
 | ----------------- | -------------------------------------------------------------------------------------------------- |
 | Welcome and menu  | `/start`                                                                                           |
 | Add a word        | `/add word`, or tap **Add word** and send words one after another                                  |
-| Browse your words | `/list` (or `/list 2` for page 2), or tap **My words**; tap a word to reveal its definition        |
+| Browse your words | `/list` (or `/list 2` for page 2), or tap **My words**; 5 words per page, sorted A-Z, tap one to reveal its definition and Share / Delete buttons |
 | Random word       | `/random`, or tap **Random word** / **Another**                                                    |
 | Reminders         | `/remind`, then pick an interval; or type `/remind 45m`, `/remind 4h`, `/remind 2d`, `/remind off` |
+| Share a word      | Tap **Share** on a word in `/list`, `/random`, or a reminder; Telegram opens your contact list to pick a chat |
+| Delete a word     | `/delete word`, or tap **Delete** next to a word in `/list`                                        |
+| Help              | `/help`, or tap **Help** in the menu                                                               |
 
 Details worth knowing:
 
 - **Definitions are automatic.** When a word is added, its definition is fetched from a dictionary API and stored. Words are shared between users, so a word someone has already added costs no extra lookup. A failed lookup never blocks saving.
-- **No duplicate storage.** Each word is stored once; users are linked to words through a join table (see [Data model](#data-model)). Removing a word from one user's list never affects other users.
+- **No duplicate storage.** Each word is stored once; users are linked to words through a join table (see [Data model](#data-model)). Deleting a word removes only that user's link, never the shared word; other users keep it.
 - **Add mode.** After tapping **Add word** (or sending `/add`), any plain text you send is saved as a word, for up to 10 minutes of inactivity. Any command, or the Done / Menu buttons, ends it.
+- **Telegram's command menu is separate.** Commands work once deployed, but the "/" list shown in the Telegram app appears only after `tasks/setBotCommands` calls `setMyCommands`.
+- **Sharing uses Telegram's native share sheet.** The Share button opens `https://t.me/share/url?...`, which pops Telegram's chat picker and pre-fills a message containing a `https://t.me/<bot>?start=w<id>` link. Opening that link delivers `/start w<id>` to the bot, so a recipient who has never used Vocabot sees the word and an **Add to my list** button. Nothing is copied or forwarded between users: the word stays in the shared `vocabulary` table and the recipient simply links to it. The incoming card also offers **Share on** and **Copy link**.
 - **Reminders** are interval based: a random word from your list every 15 minutes, 30 minutes, 1 hour, 2 hours, 3 hours, 6 hours, 12 hours or daily, or a custom interval from 15 minutes to 7 days. The first word arrives one full interval after you set it up. Each user owns a self-re-enqueueing task chain, so no global schedule is needed.
 
 ## Project structure
@@ -33,15 +38,18 @@ tgcloud/
 │   ├── message.js             Incoming messages: commands and add mode
 │   └── callback_query.js      Button taps (edits the message in place)
 ├── tasks/
+│   ├── setBotCommands.js      Registers Telegram's "/" command menu (run after deploy)
 │   ├── sendUserReminder.js    One link in a user's reminder chain: send, then enqueue next
 │   ├── bootstrapReminderChains.js  One-time task that starts chains for existing reminders
 │   ├── debugReminders.js      Diagnostic task (can be deleted when no longer needed)
 │   └── seedWords.js           One-time task that loads starter words (can be deleted afterwards)
 └── lib/
+    ├── commands.js            Command definitions for Telegram's command menu
     ├── config.js              Settings: page size, reminder limits, presets, timeouts, enqueue limit
     ├── queries.js             Every database query
     ├── dictionary.js          Fetches a word's definition from the dictionary API
-    ├── words.js               Saving a word: validate, look up definition, store, link
+    ├── words.js               Saving and deleting words: validate, look up definition, link/unlink
+    ├── shares.js              Native share links: bot deep links and word lookup
     ├── reminders.js           Reminder settings and the per-user task chain
     ├── state.js               Add-mode state, stored in kv with an expiry
     ├── screens.js             Connects a screen name to its data and its UI
@@ -60,7 +68,8 @@ handlers/message.js  or  handlers/callback_query.js     (thin: parse, upsert use
       │
 lib/screens.js  buildScreen(name, user, arg)            (fetch data for the screen)
       │
-lib/queries.js, lib/words.js, lib/reminders.js          (data and logic)
+lib/queries.js, lib/words.js, lib/shares.js,
+lib/reminders.js                                       (data and logic)
       │
 lib/ui.js  renderX(...)                                  (returns a rich message)
 ```
@@ -112,7 +121,8 @@ Requires Node.js and the `tgcloud` CLI (used through `npx`). Log in and link the
 1. **Deploy the code**: `npx tgcloud push`. The `schedules` block in `tgcloud.jsonc` is empty because reminders no longer use a global cron.
 2. **Apply database changes**: `npx tgcloud migrate`. Push only reports pending database changes, so run this whenever `schema.js` changes. The `version` column must exist before chains are started.
 3. **Start chains for existing reminders (one time)**: `npx tgcloud run tasks/bootstrapReminderChains "{}"`. Reminders created after this are chained automatically by `/remind`.
-4. Check everything with `npx tgcloud status`, and see queued chain links with `npx tgcloud tasks`.
+4. **Register Telegram's command menu**: `npx tgcloud run tasks/setBotCommands "{}"`. Deploying handlers does not update the "/" menu shown in the Telegram app; rerun this task whenever `lib/commands.js` changes.
+5. Check everything with `npx tgcloud status`, and see queued chain links with `npx tgcloud tasks`.
 
 ### Seeding starter words (optional, one time)
 
@@ -142,7 +152,6 @@ On Windows Command Prompt, wrap the JSON in **double** quotes as above. The sing
 
 ## Not built yet
 
-- Deleting a word from your list from inside the bot (the query exists: `removeWordForUser`).
 - Time-of-day reminders ("every day at 8:00"), which need each user's time zone.
 - Quiet hours (no reminders at night).
 - Avoiding recent repeats in `/random` and in reminders.
